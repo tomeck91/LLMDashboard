@@ -1,10 +1,15 @@
 const GPU_COLORS = ["#ffaa22", "#ffdd88"]; // amber / warm amber-light
-const SUP = ["\u00b9", "\u00b2", "\u00b3", "\u00b4", "\u2075", "\u2076", "\u2077", "\u2078", "\u2079", "\u2070"];
+const SUP = ["¹", "²", "³", "´", "⁵", "⁶", "⁷", "⁸", "⁹", "⁰"];
 const METRICS = [
   { key: "util_gpu", label: "GPU Utilization (%)", tickSuffix: "%" },
   { key: "mem_used_mib", label: "VRAM Used (MiB / GB)", toGB: true, tickSuffix: "GB" },
   { key: "temp_c", label: "Temperature (°C)", tickSuffix: "°C" },
   { key: "power_w", label: "Power Draw (W)", tickSuffix: " W" },
+];
+// Model backends shown in the models table. Key = field in /api/gpus payload.
+const BACKENDS = [
+  { key: "lmstudio", label: "LM STUDIO", short: "LMS" },
+  { key: "llamacpp", label: "LLAMA.CPP", short: "LLAMA" },
 ];
 
 const cardsEl = document.getElementById("cards");
@@ -66,7 +71,7 @@ function renderCards(data) {
   // Track max NVML power limit for chart Y-axis
   maxPowerW = Math.max(...data.gpus.map(g => g.power_limit_w || 0), 350);
   const names = [...new Set(data.gpus.map((g) => g.name.replace("NVIDIA GeForce ", "")))];
-  footGpusEl.textContent = `${data.gpus.length} \u00d7 ${names.join(" + ")}`;
+  footGpusEl.textContent = `${data.gpus.length} × ${names.join(" + ")}`;
 
   cardsEl.innerHTML = data.gpus.map((g, i) => {
     const color = "#ffaa22"; // warm amber for all bars
@@ -215,7 +220,7 @@ async function tick() {
     if (data.gpus.length) renderCards(data);           // sets "driver X" meta
     else metaEl.textContent = data.driver_version || ""; // "initializing..." or init error
     renderHost(data.host);
-    renderModels(data.lmstudio);
+    renderModels(data);
   } catch (e) {
     dotEl.classList.add("offline");
     metaEl.textContent = "connection lost — retrying…";
@@ -229,38 +234,56 @@ async function tickHistory() {
   } catch (e) { /* transient; next tick retries */ }
 }
 
-// ---------- models panel ----------
-function renderModels(lm) {
+// ---------- models panel (LM Studio + llama.cpp) ----------
+function renderModels(data) {
   if (!modelsEl.querySelector("table")) {
-    modelsEl.innerHTML = `<table>
-      <thead><tr><th>MODEL</th><th>STATUS</th><th>GEN</th><th>SIZE</th><th>QUANT</th><th>CTX</th><th>TTL</th></tr></thead>
+    modelsEl.innerHTML = `<div class="be-status" id="be-status"></div>
+    <table>
+      <thead><tr><th>MODEL</th><th>BACKEND</th><th>STATUS</th><th>GEN</th><th>SIZE</th><th>QUANT</th><th>CTX</th><th>TTL</th></tr></thead>
       <tbody id="models-tbody"></tbody>
     </table>`;
   }
+
+  // Backend online/offline chips
+  const beEl = modelsEl.querySelector("#be-status");
+  beEl.innerHTML = BACKENDS.map((b) => {
+    const online = data[b.key] && data[b.key].online;
+    return `<span class="be-chip ${online ? "on" : "off"}">${online ? "●" : "○"} ${b.label} ${online ? "online" : "offline"}</span>`;
+  }).join("");
+
+  // Merge loaded models from every backend, tagging each with its source
+  const rows = BACKENDS.flatMap((b) =>
+    ((data[b.key] && data[b.key].loaded) || []).map((m) => ({ ...m, backend: b.short }))
+  );
+
   const tbody = modelsEl.querySelector("#models-tbody");
-  if (!lm || !lm.loaded.length) {
-    const msg = lm && lm.online ? "no model loaded" : "LM Studio offline";
-    tbody.innerHTML = `<tr><td colspan="7" class="size">${msg}</td></tr>`;
+  if (!rows.length) {
+    const anyOnline = BACKENDS.some((b) => data[b.key] && data[b.key].online);
+    const msg = anyOnline ? "no model loaded" : "no model server online";
+    tbody.innerHTML = `<tr><td colspan="8" class="size">${msg}</td></tr>`;
     return;
   }
+
   const fmtSize = (gb) => gb != null ? gb.toFixed(1) + " GB" : "—";
   const fmtCtx = (n) => n >= 1000 ? (n / 1000).toFixed(0) + "k" : String(n);
   const order = { generating: 0, processingPrompt: 0, loaded: 0, loading: 1, idle: 2, unloading: 3 };
-  const sorted = [...lm.loaded].sort((a, b) => (order[a.status] ?? 2) - (order[b.status] ?? 2));
+  const sorted = rows.sort((a, b) => (order[a.status] ?? 2) - (order[b.status] ?? 2));
   const BADGE = { generating: "loaded", processingPrompt: "loaded", loaded: "loaded", loading: "loading", unloading: "unloading" };
   tbody.innerHTML = sorted.map((m) => {
     const s = m.status || "";
     const cls = BADGE[s] || "idle";
-    const badgeLabel = s === "processingPrompt" ? "prompt" : s;
+    const badgeLabel = s === "processingPrompt" ? "prompt" : (s || "loaded");
     const ttl = m.ttl_remaining || "";
-    // last finished request (from `lms log stream --stats`)
+    // last finished request: LM Studio via `lms log stream --stats`, llama.cpp via timings
     const st = m.stats;
     const gen = st && st.gen_tps != null ? `${st.gen_tps.toFixed(1)} t/s` : "—";
     const tip = st ? `last request ${fmtTime(st.t)}: prompt ${st.prompt_tokens} tokens, generated ${st.gen_tokens} tokens in ${(st.total_s ?? 0).toFixed(1)}s` : "no finished request seen yet";
     return `<tr>
       <td>${m.name}</td>
+      <td><span class="badge backend">${m.backend}</span></td>
       <td><span class="badge ${cls}">${badgeLabel}</span></td>
-      <td class="gen" title="${tip}">${gen}</td>      <td class="size">${fmtSize(m.size_gb)}</td>
+      <td class="gen" title="${tip}">${gen}</td>
+      <td class="size">${fmtSize(m.size_gb)}</td>
       <td>${m.quant || "—"}</td>
       <td>${m.context ? fmtCtx(m.context) : "—"}</td>
       <td>${ttl || "—"}</td>
