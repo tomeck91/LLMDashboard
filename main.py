@@ -1,11 +1,17 @@
 """GPUDashboard backend — FastAPI + pynvml.
 
 A background thread samples every GPU once per second via NVML and keeps a
-rolling in-memory history (5 minutes). The frontend polls two endpoints:
-  GET /api/gpus      -> latest snapshot of all GPUs
+rolling in-memory history (5 minutes). Two local model servers are polled
+independently and shown in one models table:
+  - LM Studio  (native API /api/v1/models + `lms` CLI for runtime/speed stats)
+  - llama.cpp  (llama-server /v1/models, router mode or single-model)
+The frontend polls two endpoints:
+  GET /api/gpus      -> latest snapshot of all GPUs + host + both model backends
   GET /api/history   -> time series for the charts
 """
 import json
+import os
+import re
 import subprocess
 import threading
 import time
@@ -21,9 +27,20 @@ from fastapi.staticfiles import StaticFiles
 
 SAMPLE_INTERVAL = 1.0     # seconds between samples
 HISTORY_SECONDS = 300     # keep last 5 minutes
-LMSTUDIO_URL = "http://127.0.0.1:1234/api/v1/models"
+
+# Model servers. Either or both may run; override the base URLs with env vars
+# if the ports differ.
+LMSTUDIO_BASE_URL = os.environ.get("LMSTUDIO_BASE_URL", "http://127.0.0.1:1234").rstrip("/")
+LMSTUDIO_URL = f"{LMSTUDIO_BASE_URL}/api/v1/models"
 LMS_POLL_INTERVAL = 10.0  # lms ps changes only on load/unload
 LMS_FIRST_POLL = 3.0      # first poll after 3 s so panel appears quickly
+
+LLAMACPP_BASE_URL = os.environ.get("LLAMACPP_BASE_URL", "http://127.0.0.1:8090").rstrip("/")
+ROUTER_MODELS_URL = f"{LLAMACPP_BASE_URL}/v1/models"
+ROUTER_COMPLETIONS_URL = f"{LLAMACPP_BASE_URL}/v1/chat/completions"
+ROUTER_POLL_INTERVAL = 10.0   # poll /v1/models every 10 s
+SPEED_POLL_INTERVAL = 30.0    # measure gen speed every 30 s via tiny completion
+
 _PROJECT_ROOT = Path(__file__).resolve().parent  # git repo root (main.py lives at the top)
 STATIC_DIR = _PROJECT_ROOT / "static"
 
@@ -111,11 +128,12 @@ class PsutilReader:
 
 
 class LmStudioReader:
-    """Unified LM Studio reader — merges HTTP API + CLI data sources.
+    """LM Studio data source — merges HTTP API + CLI data.
 
     The HTTP API (GET /api/v1/models) provides model identity and config
     metadata (name, quantization, context_length, parallel). The CLI tool
     (`lms ps --json`) provides runtime state (status, TTL countdown, device).
+    `lms log stream --stats` provides exact generation speed of the last request.
 
     Both sources are polled in the background; results are merged by model
     name so the frontend receives one shape regardless of which source
@@ -354,6 +372,167 @@ def _format_ttl(ms):
     return f"{m:02d}:{sec:02d}"
 
 
+class LlamaRouterReader:
+    """llama.cpp data source — reads model state and generation speed from llama-server.
+
+    Works with both llama-server modes:
+      - router mode: /v1/models lists every model with status.value
+        ("loaded"/"unloaded"); only loaded ones are shown.
+      - single-model mode: no status block, the one model is always loaded.
+
+    Polls GET /v1/models every ROUTER_POLL_INTERVAL seconds. When a model is
+    loaded, periodically sends a tiny completion (max_tokens=3) to capture the
+    server's `timings` (predicted_per_second, prompt_per_second) as live speed.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._online = False
+        self._loaded: list[dict] = []
+        self._stats: dict[str, dict] = {}  # model_id -> last speed stats
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        last_poll = 0.0
+        last_speed = 0.0
+        while True:
+            try:
+                now = time.time()
+                if now - last_poll >= ROUTER_POLL_INTERVAL:
+                    last_poll = now
+                    self._poll_models()
+                if now - last_speed >= SPEED_POLL_INTERVAL and self._loaded:
+                    last_speed = now
+                    self._poll_speed()
+            except Exception as e:
+                print(f"llama.cpp poll error: {e}")
+            time.sleep(2)
+
+    def _poll_models(self):
+        """Poll /v1/models and update loaded model list."""
+        try:
+            with urllib.request.urlopen(ROUTER_MODELS_URL, timeout=3) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            loaded = self.parse_models(data)
+            with self._lock:
+                self._online = True
+                self._loaded = loaded
+        except Exception:
+            with self._lock:
+                self._online = False
+                self._loaded = []
+
+    @classmethod
+    def parse_models(cls, data: dict) -> list[dict]:
+        """Convert a llama-server GET /v1/models body into loaded-model dicts."""
+        loaded = []
+        for m in data.get("data", []):
+            status = m.get("status") or {}
+            # Router mode reports status.value; single-model mode has no status block.
+            if "value" in status and status.get("value") != "loaded":
+                continue
+            meta = m.get("meta") or {}
+            args = status.get("args") or []
+            size_bytes = meta.get("size")
+            loaded.append({
+                "id": m.get("id"),
+                "name": m.get("id"),
+                "quant": cls._extract_quant(meta, m),
+                "size_gb": round(size_bytes / 1024**3, 1) if size_bytes else None,
+                "context": cls._extract_int_arg(args, "--ctx-size") or meta.get("n_ctx", 0),
+                "parallel": 2,  # router default
+                "status": "loaded",
+                "ttl_remaining": None,
+                "device": cls._extract_device(args),
+            })
+        return loaded
+
+    def _poll_speed(self):
+        """Send a tiny completion to each loaded model to capture timing stats."""
+        for m in list(self._loaded):
+            model_id = m.get("id")
+            if not model_id:
+                continue
+            try:
+                body = json.dumps({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 3,
+                    "stream": False,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    ROUTER_COMPLETIONS_URL,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    resp = json.loads(r.read().decode("utf-8"))
+                t = resp.get("timings") or {}
+                usage = resp.get("usage") or {}
+                with self._lock:
+                    self._stats[model_id] = {
+                        "gen_tps": t.get("predicted_per_second"),
+                        "prompt_tps": t.get("prompt_per_second"),
+                        "prompt_tokens": usage.get("prompt_tokens"),
+                        "gen_tokens": usage.get("completion_tokens"),
+                        "total_s": (t.get("predicted_ms", 0) + t.get("prompt_ms", 0)) / 1000.0,
+                        "t": time.time(),
+                    }
+            except Exception:
+                pass  # model busy or transient error; keep last stats
+
+    @staticmethod
+    def _extract_int_arg(args: list[str], flag: str) -> int | None:
+        """Pull an integer value for a CLI flag from args list."""
+        for i, a in enumerate(args):
+            if a == flag and i + 1 < len(args):
+                try:
+                    return int(args[i + 1])
+                except ValueError:
+                    return None
+        return None
+
+    @staticmethod
+    def _extract_device(args: list[str]) -> str | None:
+        """Pull --device value from args (e.g. CUDA1 → 'GPU 1')."""
+        for i, a in enumerate(args):
+            if a == "--device" and i + 1 < len(args):
+                dev = args[i + 1]  # e.g. "CUDA1"
+                if dev.upper().startswith("CUDA"):
+                    num = dev.upper().replace("CUDA", "")
+                    return f"GPU {num}" if num else "GPU"
+                return dev
+        return None
+
+    @staticmethod
+    def _extract_quant(meta: dict, model: dict) -> str | None:
+        """Extract quant label from meta.ftype (e.g. 'Q4_K - Small' → 'Q4_K_S')."""
+        ftype = meta.get("ftype", "")
+        if ftype:
+            # "Q4_K - Small" → "Q4_K"; "Q5_K_XL" stays
+            return ftype.split(" - ")[0].strip() or None
+        # Fallback: parse from model path (e.g. ...Q4_K_S.gguf)
+        args = (model.get("status") or {}).get("args") or []
+        for i, a in enumerate(args):
+            if a == "--model" and i + 1 < len(args):
+                path = args[i + 1]
+                match = re.search(r"-(Q\d+[_A-Z]*\d*_?XS?)", path)
+                if match:
+                    return match.group(1)
+        return None
+
+    def poll(self) -> dict:
+        """Return current model state in the same shape as LmStudioReader.poll()."""
+        with self._lock:
+            models = [dict(m) for m in self._loaded]
+            stats = dict(self._stats)
+            online = self._online
+        for m in models:
+            m["stats"] = stats.get(m.get("id"))
+        return {"online": online, "loaded": models}
+
+
 class Sampler:
     """Deep module: small interface, large implementation.
 
@@ -361,7 +540,7 @@ class Sampler:
       - snapshot() -> dict | None
       - history_payload(minutes=5) -> dict
 
-    All data sources (NVML, psutil, HTTP, CLI) are internal adapters.
+    All data sources (NVML, psutil, LM Studio, llama.cpp) are internal adapters.
     """
 
     def __init__(self):
@@ -380,7 +559,6 @@ class Sampler:
 
     def _wait_for_first_sample(self, timeout: float = 5.0):
         """Block until first sample is available or timeout."""
-        import time
         start = time.time()
         while self._latest is None:
             if time.time() - start > timeout:
@@ -425,11 +603,12 @@ class Sampler:
 
     def _run(self):
         """Background loop: poll all sources every SAMPLE_INTERVAL seconds."""
-        # Initialize readers (NVML, psutil, HTTP+CLI). _gpu_reader is assigned
-        # last so hasattr(self, "_gpu_reader") means "all readers ready".
+        # Initialize readers. _gpu_reader is assigned last so
+        # hasattr(self, "_gpu_reader") means "all readers ready".
         try:
             host_reader = PsutilReader()
             lmstudio_reader = LmStudioReader()
+            llamacpp_reader = LlamaRouterReader()
             gpu_reader = NvmlReader()
         except Exception as e:
             self.error = f"sampler init failed: {e}"
@@ -437,6 +616,7 @@ class Sampler:
             return
         self._host_reader = host_reader
         self._lmstudio_reader = lmstudio_reader
+        self._llamacpp_reader = llamacpp_reader
         self._gpu_reader = gpu_reader
 
         while True:
@@ -447,6 +627,7 @@ class Sampler:
                     "gpus": [self._gpu_reader.poll(i) for i in range(self._gpu_reader.count)],
                     "host": self._host_reader.poll(),
                     "lmstudio": self._lmstudio_reader.poll(),
+                    "llamacpp": self._llamacpp_reader.poll(),
                 }
             except Exception as e:  # keep the thread alive on any transient error
                 print(f"Sampling error: {e}")
@@ -558,4 +739,4 @@ async def add_no_cache(request, call_next):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=5000, log_level="warning")

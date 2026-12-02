@@ -153,12 +153,16 @@
   #models .badge.unloading { color: var(--hot); border-color: var(--hot); }
   #models .size { color: var(--muted); }
   #models .gen { color: var(--amber-light); }
+  #models .badge.backend { color: var(--amber-light); border-color: var(--amber-dark); }
+  #models .be-status { display: flex; gap: 16px; flex-wrap: wrap; font-size: 11px; letter-spacing: 1px; margin-bottom: 6px; }
+  #models .be-chip.on { color: var(--ok); }
+  #models .be-chip.off { color: var(--muted); }
 </style>
 </head>
 <body>
 <header>
   <div id="live-dot"></div>
-  <h1>LLM Dashboard</h1>
+  <h1>GPU DECK</h1>
   <div class="host-stats">
     <div class="host-stat"><label>CPU</label><b id="host-cpu">&ndash;</b></div>
     <div class="host-stat"><label>RAM</label><b id="host-ram">&ndash;</b></div>
@@ -180,6 +184,6 @@
   <span class="ver right">v0-stable</span>
 </footer>
 
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
